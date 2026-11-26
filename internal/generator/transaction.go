@@ -187,6 +187,19 @@ func GenerateProjectTransactional(
 	if err := securefs.EnsureDir(stageSecrets, 0o700); err != nil {
 		return err
 	}
+	// Resolve active services before selecting application state to preserve.
+	targetGenerator := NewGeneratorWithLock(
+		cfg,
+		projectRoot,
+		reg,
+		lock,
+		cliVersion,
+	).WithManagedRoots(configTarget, secretsTarget)
+	targetGraph, err := targetGenerator.Plan()
+	if err != nil {
+		return fmt.Errorf("plan promoted runtime ownership: %w", err)
+	}
+
 	if err := seedTransactionState(
 		cfg,
 		configTarget,
@@ -225,17 +238,6 @@ func GenerateProjectTransactional(
 		if err := options.ValidateStage(stageProject); err != nil {
 			return fmt.Errorf("validate staged project: %w", err)
 		}
-	}
-	targetGenerator := NewGeneratorWithLock(
-		cfg,
-		projectRoot,
-		reg,
-		lock,
-		cliVersion,
-	).WithManagedRoots(configTarget, secretsTarget)
-	targetGraph, err := targetGenerator.Plan()
-	if err != nil {
-		return fmt.Errorf("plan promoted runtime ownership: %w", err)
 	}
 
 	roots := []transactionRootMapping{
@@ -686,15 +688,11 @@ func rollbackTransaction(manifest *transactionManifest) error {
 						fmt.Errorf("verify restored file %s: %w", entry.Target, err),
 					)
 				}
-			} else if err := removeTransactionTargetFile(entry.Target); err != nil {
+			} else if err := undoTransactionTarget(manifest.AllowedRoots, entry); err != nil {
 				rollbackErrors = append(rollbackErrors, err)
 			}
 		case "dir":
-			if entry.Existed {
-				if err := os.Chmod(entry.Target, os.FileMode(entry.OriginalMode).Perm()); err != nil {
-					rollbackErrors = append(rollbackErrors, err)
-				}
-			} else if err := os.Remove(entry.Target); err != nil && !os.IsNotExist(err) {
+			if err := undoTransactionTarget(manifest.AllowedRoots, entry); err != nil {
 				rollbackErrors = append(rollbackErrors, err)
 			}
 		}
@@ -722,18 +720,76 @@ func restoreTransactionFile(entry transactionEntry, data []byte) error {
 	)
 }
 
-func removeTransactionTargetFile(path string) error {
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
+// undoTransactionTarget uses a managed root to pin the target's parent
+// before removing an entry or restoring a directory's mode.
+func undoTransactionTarget(roots []string, entry transactionEntry) error {
+	target := filepath.Clean(entry.Target)
+	parentPath, name := filepath.Dir(target), filepath.Base(target)
+	var anchor string
+	for _, root := range roots {
+		if pathWithin(root, parentPath) {
+			anchor = root
+			break
+		}
+		if filepath.Clean(root) == target {
+			anchor = parentPath
+		}
+	}
+	if anchor == "" {
+		return fmt.Errorf("rollback target %s is outside managed roots", target)
+	}
+
+	err := undoPinnedTransactionTarget(anchor, parentPath, name, entry)
+	if errors.Is(err, os.ErrNotExist) && !entry.Existed {
 		return nil
 	}
 	if err != nil {
+		return fmt.Errorf("roll back %s: %w", target, err)
+	}
+	return nil
+}
+
+func undoPinnedTransactionTarget(
+	anchor, parentPath, name string,
+	entry transactionEntry,
+) error {
+	relative, err := filepath.Rel(anchor, parentPath)
+	if err != nil {
 		return err
 	}
-	if info.IsDir() {
-		return fmt.Errorf("refusing to remove directory at transaction file target %s", path)
+	root, _, err := securefs.OpenVerifiedRoot(anchor)
+	if err != nil {
+		return err
 	}
-	return os.Remove(path)
+	defer root.Close()
+	parent, err := securefs.OpenPinnedDirectoryAt(root, relative, false, 0)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	if entry.Existed {
+		dir, err := securefs.OpenPinnedDirectoryAt(parent, name, false, 0)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		directory, err := dir.Open(".")
+		if err != nil {
+			return err
+		}
+		defer directory.Close()
+		return directory.Chmod(os.FileMode(entry.OriginalMode).Perm())
+	}
+
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() != (entry.Kind == "dir") ||
+		(entry.Kind == "file" && !info.Mode().IsRegular()) {
+		return fmt.Errorf("rollback target has unexpected type for %s", entry.Kind)
+	}
+	return parent.Remove(name)
 }
 
 func transactionFileDigest(path string) (string, error) {

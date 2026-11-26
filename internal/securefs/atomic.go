@@ -222,18 +222,30 @@ func ensureDir(
 	mode fs.FileMode,
 	beforeFinalMetadata func(),
 ) error {
+	target, err := prepareDirectory(path, mode, beforeFinalMetadata)
+	if err != nil {
+		return err
+	}
+	return target.Close()
+}
+
+func prepareDirectory(
+	path string,
+	mode fs.FileMode,
+	beforeFinalMetadata func(),
+) (target *os.Root, err error) {
 	if path == "" {
-		return fmt.Errorf("directory path is empty")
+		return nil, fmt.Errorf("directory path is empty")
 	}
 	if mode.Perm() != mode {
-		return fmt.Errorf("directory mode must contain permission bits only")
+		return nil, fmt.Errorf("directory mode must contain permission bits only")
 	}
 	cleaned, err := filepath.Abs(filepath.Clean(path))
 	if err != nil {
-		return fmt.Errorf("resolve directory path %s: %w", path, err)
+		return nil, fmt.Errorf("resolve directory path %s: %w", path, err)
 	}
 	if filepath.Dir(cleaned) == cleaned {
-		return fmt.Errorf("refusing to change filesystem root mode")
+		return nil, fmt.Errorf("refusing to change filesystem root mode")
 	}
 
 	current := cleaned
@@ -242,63 +254,67 @@ func ensureDir(
 		switch {
 		case err == nil:
 			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("directory %s must not contain symlink component %s", path, current)
+				return nil, fmt.Errorf("directory %s must not contain symlink component %s", path, current)
 			}
 			if !info.IsDir() {
-				return fmt.Errorf("directory %s has non-directory component %s", path, current)
+				return nil, fmt.Errorf("directory %s has non-directory component %s", path, current)
 			}
 			goto pin
 		case errors.Is(err, os.ErrNotExist):
 			parent := filepath.Dir(current)
 			if parent == current {
-				return fmt.Errorf("directory %s has no existing parent", path)
+				return nil, fmt.Errorf("directory %s has no existing parent", path)
 			}
 			current = parent
 		default:
-			return fmt.Errorf("inspect directory component %s: %w", current, err)
+			return nil, fmt.Errorf("inspect directory component %s: %w", current, err)
 		}
 	}
 
 pin:
 	root, _, err := OpenVerifiedRoot(current)
 	if err != nil {
-		return fmt.Errorf("pin existing directory component %s: %w", current, err)
+		return nil, fmt.Errorf("pin existing directory component %s: %w", current, err)
 	}
 	defer root.Close()
 
 	relative, err := filepath.Rel(current, cleaned)
 	if err != nil {
-		return fmt.Errorf("resolve directory path below %s: %w", current, err)
+		return nil, fmt.Errorf("resolve directory path below %s: %w", current, err)
 	}
-	target, err := openPinnedRootDirectoryAt(root, relative, true, mode)
+	pinned, err := openPinnedRootDirectoryAt(root, relative, true, mode)
 	if err != nil {
-		return fmt.Errorf("create and pin directory %s: %w", cleaned, err)
+		return nil, fmt.Errorf("create and pin directory %s: %w", cleaned, err)
 	}
-	defer target.Close()
+	defer func() {
+		if err != nil {
+			_ = pinned.Close()
+		}
+	}()
 
 	if beforeFinalMetadata != nil {
 		beforeFinalMetadata()
 	}
-	directory, err := target.Open(".")
+	directory, err := pinned.Open(".")
 	if err != nil {
-		return fmt.Errorf("open pinned directory %s: %w", cleaned, err)
+		return nil, fmt.Errorf("open pinned directory %s: %w", cleaned, err)
 	}
 	defer directory.Close()
 	pinnedInfo, err := directory.Stat()
 	if err != nil || !pinnedInfo.IsDir() {
-		return fmt.Errorf("pinned directory %s is not a directory", cleaned)
+		return nil, fmt.Errorf("pinned directory %s is not a directory", cleaned)
 	}
 	if err := directory.Chmod(mode); err != nil {
-		return fmt.Errorf("set directory mode for %s: %w", cleaned, err)
+		return nil, fmt.Errorf("set directory mode for %s: %w", cleaned, err)
 	}
 	currentInfo, err := os.Lstat(cleaned)
 	if err != nil ||
 		currentInfo.Mode()&os.ModeSymlink != 0 ||
 		!currentInfo.IsDir() ||
 		!os.SameFile(pinnedInfo, currentInfo) {
-		return fmt.Errorf("directory %s changed while metadata was applied", cleaned)
+		return nil, fmt.Errorf("directory %s changed while metadata was applied", cleaned)
 	}
-	return nil
+	return pinned, nil
 }
 
 // WriteFileAtomic replaces path only after the complete new content has been
@@ -412,25 +428,42 @@ func WriteReaderAtomic(
 	}
 
 	dir := filepath.Dir(path)
-	if err := EnsureDir(dir, dirMode); err != nil {
+	root, err := prepareDirectory(dir, dirMode, nil)
+	if err != nil {
 		return fmt.Errorf("prepare parent directory %s: %w", dir, err)
 	}
+	defer root.Close()
+	name := filepath.Base(path)
+	if name == "." || !filepath.IsLocal(name) {
+		return fmt.Errorf("atomic write target is invalid: %s", path)
+	}
 
-	temp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	reference, err := root.Stat(".")
+	if err != nil {
+		return fmt.Errorf("inspect parent directory %s: %w", dir, err)
+	}
+	if info, statErr := root.Lstat(name); statErr == nil {
+		if info.Mode().IsRegular() {
+			reference = info
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect replacement target %s: %w", path, statErr)
+	}
+
+	temp, tempName, err := createRootTemporaryFile(root, name)
 	if err != nil {
 		return fmt.Errorf("create temporary file for %s: %w", path, err)
 	}
-	tempPath := temp.Name()
 	defer func() {
 		if temp != nil {
 			_ = temp.Close()
 		}
-		if err != nil {
-			_ = os.Remove(tempPath)
+		if tempName != "" {
+			_ = root.Remove(tempName)
 		}
 	}()
 
-	if err = ApplyReplacementOwnership(temp, path); err != nil {
+	if err = InheritFileOwnership(temp, reference); err != nil {
 		return err
 	}
 	if err = temp.Chmod(fileMode); err != nil {
@@ -459,13 +492,12 @@ func WriteReaderAtomic(
 	}
 	temp = nil
 
-	if err = os.Rename(tempPath, path); err != nil {
+	if err = root.Rename(tempName, name); err != nil {
 		return fmt.Errorf("replace %s atomically: %w", path, err)
 	}
 
-	// #nosec G304 -- dir is the already-validated parent of the exact atomic
-	// replacement target and is opened only for an fsync.
-	parent, openErr := os.Open(dir)
+	tempName = ""
+	parent, openErr := root.Open(".")
 	if openErr != nil {
 		return fmt.Errorf("open parent directory %s for sync: %w", dir, openErr)
 	}

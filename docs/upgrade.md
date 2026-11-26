@@ -20,7 +20,7 @@ SDBX separates changes that have different rollback boundaries:
 No SDBX command can guarantee rollback of an upstream application's database
 schema. Preserve application-consistent state separately.
 
-The current maintenance candidate updates Go to 1.27.3, Traefik to 3.7.17,
+The current maintenance candidate updates Go to 1.27.4, Traefik to 3.7.17,
 Cloudflared to 2026.10.7, and the reviewed catalog image digests. Recyclarr now
 uses its stable `8.8.1` tag because upstream no longer publishes `latest`.
 Review application upgrade guides before applying the new images, especially

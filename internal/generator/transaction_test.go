@@ -781,7 +781,8 @@ func TestApplyFailureCanRollBackPreviouslyPromotedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest := transactionManifest{
-		SecretsRoot: filepath.Join(root, "secrets"),
+		SecretsRoot:  filepath.Join(root, "secrets"),
+		AllowedRoots: []string{root},
 		Entries: []transactionEntry{
 			{
 				Kind:         "file",
